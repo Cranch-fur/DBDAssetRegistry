@@ -73,7 +73,7 @@ A cooked runtime scan creates Blueprint `FAssetData` records without the `Parent
 
 The plugin fixes this in three steps:
 
-1. `BuildTileAssetCache` calls `AssetRegistry.GetAssetsByPath` for each config folder under `/Game/Blueprints/Tiles/`. It resolves each candidate with `UAssetRegistryHelpers::GetClass` and keeps only classes derived from `ATile`. Non-tile Blueprints in those folders (for example props under `Tiles/<Theme>/Props`) are skipped and logged. It stores pointers to the accepted `FAssetData` records. The raw result arrays stay alive for the process lifetime.
+1. `BuildTileAssetCache` calls `AssetRegistry.GetAssetsByPath` for each config folder under `/Game/Blueprints/Tiles/`. It reads each candidate package file's header (through the engine's package path helper and file manager, so pak-mounted files work) and walks the `BlueprintGeneratedClass` `SuperStruct` chain to check whether it derives from `ATile`. Non-tile Blueprints in those folders (for example props under `Tiles/<Theme>/Props`) are skipped and logged. It stores pointers to the accepted `FAssetData` records. The raw result arrays stay alive for the process lifetime.
 2. `InstallTileLibraryHook` finds `UObjectLibrary::GetAssetDataList` in the `ObjectLibrary` default object vtable and hooks it with MinHook. The virtual function slot is at vtable byte offset `+0x298`.
 3. `HookGetAssetDataList` calls the original function first. It then checks the library:
    - `bHasBlueprintClasses` must be true.

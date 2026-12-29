@@ -13,6 +13,9 @@ namespace
 	constexpr uintptr_t FMemoryReallocRva = 0x528FA20;
 	constexpr uintptr_t FAssetDataCopyCtorRva = 0x4AB7390;
 	constexpr uintptr_t ContentScheduleManagerRefreshThemeRecordRva = 0x46CF4F0;
+	constexpr uintptr_t FMemoryFreeRva = 0x5280AC0;
+	constexpr uintptr_t TryConvertLongPackageNameToFilenameRva = 0x53ED330;
+	constexpr uintptr_t FFileHelperLoadFileToArrayRva = 0x5350AE0;
 	constexpr size_t UObjectLibraryGetAssetDataListVtableOffset = 0x298;
 
 	struct RawFAssetDataArray
@@ -217,6 +220,514 @@ namespace
 
 		return std::filesystem::path();
 	}
+
+	constexpr uint32_t LoadFileToArraySilentFlag = 0x02;
+	constexpr uint32_t PackageFileTag = 0x9E2A83C1u;
+	constexpr int32_t ExpectedLegacyFileVersion = -7;
+
+	struct RawByteArray
+	{
+		uint8_t* data = nullptr;
+		int32_t count = 0;
+		int32_t capacity = 0;
+	};
+
+	struct ParsedImport
+	{
+		std::string classPackage;
+		std::string className;
+		std::string objectName;
+		int32_t outerIndex = 0;
+	};
+
+	struct ParsedExport
+	{
+		std::string objectName;
+		int32_t classIndex = 0;
+		int32_t superIndex = 0;
+		int32_t outerIndex = 0;
+		bool isAsset = false;
+	};
+
+	struct ParsedPackage
+	{
+		std::vector<std::string> names;
+		std::vector<ParsedImport> imports;
+		std::vector<ParsedExport> exports;
+	};
+
+	class PackageFileReader
+	{
+	public:
+		PackageFileReader(const uint8_t* inData, size_t inSize)
+			: data(inData), size(inSize)
+		{
+		}
+
+		bool ok = true;
+		size_t position = 0;
+
+		bool CanRead(size_t count) const
+		{
+			return count <= size - position;
+		}
+
+		bool Skip(size_t count)
+		{
+			if (count > size - position)
+			{
+				ok = false;
+				return false;
+			}
+
+			position += count;
+			return true;
+		}
+
+		bool ReadBytes(void* out, size_t count)
+		{
+			if (CanRead(count) == false)
+			{
+				ok = false;
+				return false;
+			}
+
+			memcpy(out, data + position, count);
+			position += count;
+			return true;
+		}
+
+		int32_t ReadI32()
+		{
+			int32_t value = 0;
+			if (ReadBytes(&value, sizeof(value)) == false)
+				return 0;
+			return value;
+		}
+
+		uint32_t ReadU32()
+		{
+			uint32_t value = 0;
+			if (ReadBytes(&value, sizeof(value)) == false)
+				return 0;
+			return value;
+		}
+
+		int64_t ReadI64()
+		{
+			int64_t value = 0;
+			if (ReadBytes(&value, sizeof(value)) == false)
+				return 0;
+			return value;
+		}
+
+		bool ReadFString(std::string& out);
+
+	private:
+		const uint8_t* data;
+		size_t size;
+	};
+
+	std::string Utf16BytesToUtf8(const uint8_t* bytes, int32_t characterCount)
+	{
+		if (characterCount <= 0)
+			return std::string();
+
+		std::wstring wide(static_cast<size_t>(characterCount), L'\0');
+		for (int32_t index = 0; index < characterCount; index++)
+		{
+			const uint16_t character = static_cast<uint16_t>(bytes[index * 2]) | (static_cast<uint16_t>(bytes[index * 2 + 1]) << 8);
+			wide[static_cast<size_t>(index)] = static_cast<wchar_t>(character);
+		}
+
+		while (wide.empty() == false && wide.back() == L'\0')
+			wide.pop_back();
+
+		if (wide.empty())
+			return std::string();
+
+		const int size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+		if (size <= 0)
+			return std::string();
+
+		std::string result(static_cast<size_t>(size), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), result.data(), size, nullptr, nullptr);
+		return result;
+	}
+
+	bool PackageFileReader::ReadFString(std::string& out)
+	{
+		out.clear();
+		const int32_t length = ReadI32();
+		if (ok == false)
+			return false;
+
+		if (length == 0)
+			return true;
+
+		if (length > 0)
+		{
+			if (length > 1000000 || CanRead(static_cast<size_t>(length)) == false)
+			{
+				ok = false;
+				return false;
+			}
+
+			out.assign(reinterpret_cast<const char*>(data + position), static_cast<size_t>(length));
+			position += static_cast<size_t>(length);
+			while (out.empty() == false && out.back() == '\0')
+				out.pop_back();
+			return true;
+		}
+
+		const int32_t characterCount = -length;
+		if (characterCount > 1000000 || CanRead(static_cast<size_t>(characterCount) * 2) == false)
+		{
+			ok = false;
+			return false;
+		}
+
+		out = Utf16BytesToUtf8(data + position, characterCount);
+		position += static_cast<size_t>(characterCount) * 2;
+		return true;
+	}
+
+	bool ParseCookedPackage(const uint8_t* data, size_t size, ParsedPackage& outPackage)
+	{
+		PackageFileReader header(data, size);
+		const uint32_t tag = header.ReadU32();
+		const int32_t legacyFileVersion = header.ReadI32();
+		header.ReadI32(); // LegacyUE3Version
+		header.ReadI32(); // FileVersionUE4
+		header.ReadI32(); // FileVersionLicenseeUE4
+
+		if (header.ok == false || tag != PackageFileTag || legacyFileVersion != ExpectedLegacyFileVersion)
+			return false;
+
+		const int32_t customVersionCount = header.ReadI32();
+		if (header.ok == false || customVersionCount < 0 || customVersionCount > 10000 || header.Skip(static_cast<size_t>(customVersionCount) * 20) == false)
+			return false;
+
+		header.ReadI32(); // TotalHeaderSize
+		std::string folderName;
+		if (header.ReadFString(folderName) == false)
+			return false;
+
+		const uint32_t packageFlags = header.ReadU32();
+		const int32_t nameCount = header.ReadI32();
+		const int32_t nameOffset = header.ReadI32();
+		const bool isFilterEditorOnly = (packageFlags & 0x80000000u) != 0;
+
+		if (header.ok == false || nameCount <= 0 || nameOffset <= 0)
+			return false;
+
+		if (isFilterEditorOnly == false)
+		{
+			std::string localizationId;
+			if (header.ReadFString(localizationId) == false)
+				return false;
+		}
+
+		header.ReadI32(); // GatherableTextDataCount
+		header.ReadI32(); // GatherableTextDataOffset
+		const int32_t exportCount = header.ReadI32();
+		const int32_t exportOffset = header.ReadI32();
+		const int32_t importCount = header.ReadI32();
+		const int32_t importOffset = header.ReadI32();
+
+		if (header.ok == false || exportCount < 0 || importCount < 0 || exportCount > 1000000 || importCount > 1000000 ||
+			exportOffset < 0 || importOffset < 0 || static_cast<size_t>(exportOffset) > size || static_cast<size_t>(importOffset) > size)
+		{
+			return false;
+		}
+
+		PackageFileReader nameReader(data, size);
+		nameReader.position = static_cast<size_t>(nameOffset);
+		outPackage.names.reserve(static_cast<size_t>(nameCount));
+		for (int32_t index = 0; index < nameCount; index++)
+		{
+			const int32_t stringLength = nameReader.ReadI32();
+			if (nameReader.ok == false)
+				return false;
+
+			std::string name;
+			if (stringLength > 0)
+			{
+				if (stringLength > 100000 || nameReader.CanRead(static_cast<size_t>(stringLength)) == false)
+					return false;
+
+				name.assign(reinterpret_cast<const char*>(data + nameReader.position), static_cast<size_t>(stringLength));
+				nameReader.position += static_cast<size_t>(stringLength);
+				while (name.empty() == false && name.back() == '\0')
+					name.pop_back();
+			}
+			else if (stringLength < 0)
+			{
+				const int32_t characterCount = -stringLength;
+				if (characterCount > 100000 || nameReader.CanRead(static_cast<size_t>(characterCount) * 2) == false)
+					return false;
+
+				name = Utf16BytesToUtf8(data + nameReader.position, characterCount);
+				nameReader.position += static_cast<size_t>(characterCount) * 2;
+			}
+
+			if (nameReader.Skip(4) == false)
+				return false;
+
+			outPackage.names.push_back(std::move(name));
+		}
+
+		auto readName = [&outPackage](PackageFileReader& reader, std::string& outName) -> bool
+		{
+			const int32_t nameIndex = reader.ReadI32();
+			const int32_t number = reader.ReadI32();
+			if (reader.ok == false || nameIndex < 0 || static_cast<size_t>(nameIndex) >= outPackage.names.size())
+				return false;
+
+			outName = outPackage.names[static_cast<size_t>(nameIndex)];
+			if (number > 0)
+			{
+				outName += "_";
+				outName += std::to_string(number - 1);
+			}
+
+			return true;
+		};
+
+		PackageFileReader importReader(data, size);
+		importReader.position = static_cast<size_t>(importOffset);
+		outPackage.imports.reserve(static_cast<size_t>(importCount));
+		for (int32_t index = 0; index < importCount; index++)
+		{
+			ParsedImport import;
+			if (readName(importReader, import.classPackage) == false ||
+				readName(importReader, import.className) == false)
+			{
+				return false;
+			}
+
+			import.outerIndex = importReader.ReadI32();
+			if (importReader.ok == false || readName(importReader, import.objectName) == false)
+				return false;
+
+			if (isFilterEditorOnly == false)
+			{
+				std::string packageName;
+				if (readName(importReader, packageName) == false)
+					return false;
+			}
+
+			outPackage.imports.push_back(std::move(import));
+		}
+
+		PackageFileReader exportReader(data, size);
+		exportReader.position = static_cast<size_t>(exportOffset);
+		outPackage.exports.reserve(static_cast<size_t>(exportCount));
+		for (int32_t index = 0; index < exportCount; index++)
+		{
+			ParsedExport exportEntry;
+			exportEntry.classIndex = exportReader.ReadI32();
+			exportEntry.superIndex = exportReader.ReadI32();
+			exportReader.ReadI32(); // TemplateIndex
+			exportEntry.outerIndex = exportReader.ReadI32();
+			if (exportReader.ok == false || readName(exportReader, exportEntry.objectName) == false)
+				return false;
+
+			exportReader.ReadU32(); // ObjectFlags
+			exportReader.ReadI64(); // SerialSize
+			exportReader.ReadI64(); // SerialOffset
+			if (exportReader.ok == false || exportReader.Skip(3 * 4) == false || exportReader.Skip(16) == false)
+				return false;
+
+			exportReader.ReadU32(); // PackageFlags
+			if (exportReader.ok == false || exportReader.Skip(4) == false)
+				return false;
+
+			const uint32_t isAsset = exportReader.ReadU32();
+			if (exportReader.ok == false || exportReader.Skip(5 * 4) == false)
+				return false;
+
+			exportEntry.isAsset = isAsset != 0;
+			outPackage.exports.push_back(std::move(exportEntry));
+		}
+
+		return true;
+	}
+
+	bool ReadPackageFileBytes(const std::wstring& packageName, std::vector<uint8_t>& outBytes)
+	{
+		const uintptr_t imageBase = reinterpret_cast<uintptr_t>(GetModuleHandle(nullptr));
+		auto tryConvertLongPackageNameToFilename = reinterpret_cast<bool(__fastcall*)(const SDK::FString*, SDK::FString*, const SDK::FString*)>(imageBase + TryConvertLongPackageNameToFilenameRva);
+		auto loadFileToArray = reinterpret_cast<bool(__fastcall*)(RawByteArray*, const wchar_t*, uint32_t)>(imageBase + FFileHelperLoadFileToArrayRva);
+		auto freeMemory = reinterpret_cast<void(__fastcall*)(void*)>(imageBase + FMemoryFreeRva);
+
+		SDK::FString packageNameString(packageName.c_str());
+		SDK::FString extensionString(L".uasset");
+		SDK::FString filenameString;
+		if (tryConvertLongPackageNameToFilename(&packageNameString, &filenameString, &extensionString) == false || filenameString.CStr() == nullptr)
+		{
+			if (filenameString.CStr() != nullptr)
+				freeMemory(filenameString.CStr());
+			return false;
+		}
+
+		RawByteArray bytes{};
+		const bool loaded = loadFileToArray(&bytes, filenameString.CStr(), LoadFileToArraySilentFlag);
+		freeMemory(filenameString.CStr());
+
+		if (loaded == false || bytes.data == nullptr || bytes.count <= 0)
+		{
+			if (bytes.data != nullptr)
+				freeMemory(bytes.data);
+			return false;
+		}
+
+		outBytes.assign(bytes.data, bytes.data + bytes.count);
+		freeMemory(bytes.data);
+		return true;
+	}
+
+	class TileClassResolver
+	{
+	public:
+		bool IsTileAsset(const SDK::FAssetData& assetData)
+		{
+			std::wstring packageName;
+			if (Utf8ToWide(assetData.PackageName.GetRawString(), packageName) == false || packageName.empty())
+				return false;
+
+			const std::string assetName = assetData.AssetName.GetRawString();
+			return IsTileClass(packageName, assetName, 0);
+		}
+
+	private:
+		std::map<std::wstring, std::shared_ptr<ParsedPackage>> packageCache;
+		std::map<std::pair<std::wstring, std::string>, bool> classCache;
+
+		std::shared_ptr<ParsedPackage> GetPackage(const std::wstring& packageName)
+		{
+			auto cached = packageCache.find(packageName);
+			if (cached != packageCache.end())
+				return cached->second;
+
+			std::shared_ptr<ParsedPackage> parsed;
+			std::vector<uint8_t> fileBytes;
+			if (ReadPackageFileBytes(packageName, fileBytes))
+			{
+				auto package = std::make_shared<ParsedPackage>();
+				if (ParseCookedPackage(fileBytes.data(), fileBytes.size(), *package))
+					parsed = package;
+			}
+
+			packageCache.emplace(packageName, parsed);
+			return parsed;
+		}
+
+		bool IsTileClass(const std::wstring& packageName, const std::string& className, int depth)
+		{
+			if (depth > 16)
+				return false;
+
+			const auto cacheKey = std::make_pair(packageName, className);
+			auto cached = classCache.find(cacheKey);
+			if (cached != classCache.end())
+				return cached->second;
+
+			classCache.emplace(cacheKey, false);
+
+			bool result = false;
+			std::shared_ptr<ParsedPackage> package = GetPackage(packageName);
+			if (package)
+			{
+				auto findClassExport = [&package](const std::string& name) -> const ParsedExport*
+				{
+					for (const ParsedExport& exportEntry : package->exports)
+					{
+						if (exportEntry.objectName == name && exportEntry.superIndex != 0)
+							return &exportEntry;
+					}
+					return nullptr;
+				};
+
+				const ParsedExport* classExport = findClassExport(className);
+				if (classExport == nullptr && (className.size() < 2 || className.compare(className.size() - 2, 2, "_C") != 0))
+					classExport = findClassExport(className + "_C");
+
+				if (classExport != nullptr)
+					result = IsSuperClassTile(*package, packageName, classExport->superIndex, depth + 1);
+			}
+
+			classCache[cacheKey] = result;
+			return result;
+		}
+
+		bool IsSuperClassTile(const ParsedPackage& package, const std::wstring& packageName, int32_t superIndex, int depth)
+		{
+			if (superIndex > 0)
+			{
+				const size_t exportIndex = static_cast<size_t>(superIndex - 1);
+				if (exportIndex >= package.exports.size())
+					return false;
+
+				return IsTileClass(packageName, package.exports[exportIndex].objectName, depth + 1);
+			}
+
+			if (superIndex < 0)
+			{
+				const size_t importIndex = static_cast<size_t>(-superIndex - 1);
+				if (importIndex >= package.imports.size())
+					return false;
+
+				const ParsedImport& parentImport = package.imports[importIndex];
+				std::wstring parentPackageName;
+				int32_t outerIndex = parentImport.outerIndex;
+				for (int step = 0; step < 32; step++)
+				{
+					if (outerIndex < 0)
+					{
+						const size_t outerImportIndex = static_cast<size_t>(-outerIndex - 1);
+						if (outerImportIndex >= package.imports.size())
+							break;
+
+						const ParsedImport& outerImport = package.imports[outerImportIndex];
+						if (outerImport.outerIndex == 0)
+						{
+							Utf8ToWide(outerImport.objectName, parentPackageName);
+							break;
+						}
+
+						outerIndex = outerImport.outerIndex;
+					}
+					else if (outerIndex > 0)
+					{
+						parentPackageName = packageName;
+						break;
+					}
+					else
+					{
+						break;
+					}
+				}
+
+				if (parentPackageName.empty())
+					return false;
+
+				if (parentPackageName.rfind(L"/Script/", 0) == 0)
+				{
+					if (parentPackageName == L"/Script/DeadByDaylight")
+						return parentImport.objectName == "Tile" || parentImport.objectName == "EscapeTile" || parentImport.objectName == "BorderTile";
+					return false;
+				}
+
+				if (parentPackageName.rfind(L"/Game/", 0) != 0)
+					return false;
+
+				return IsTileClass(parentPackageName, parentImport.objectName, depth + 1);
+			}
+
+			return false;
+		}
+	};
 
 	SDK::UObject* GetAssetRegistryObject()
 	{
@@ -609,12 +1120,6 @@ void AssetRegistryAddons::BuildTileAssetCache(SDK::UObject* registryObject)
 		return;
 	}
 
-	if (SDK::UAssetRegistryHelpers::GetDefaultObj() == nullptr)
-	{
-		printf("[DBDAssetRegistry] Couldn't resolve AssetRegistryHelpers, skipping tile asset cache\n");
-		return;
-	}
-
 	SDK::UFunction* function = GetAssetRegistryFunction("GetAssetsByPath");
 	if (function == nullptr)
 	{
@@ -622,6 +1127,7 @@ void AssetRegistryAddons::BuildTileAssetCache(SDK::UObject* registryObject)
 		return;
 	}
 
+	TileClassResolver tileClassResolver;
 	int totalAssets = 0;
 	int totalSkipped = 0;
 	for (const Entry& entry : entries)
@@ -649,8 +1155,7 @@ void AssetRegistryAddons::BuildTileAssetCache(SDK::UObject* registryObject)
 		for (int index = 0; index < raw->count; index++)
 		{
 			const SDK::FAssetData* source = raw->data + index;
-			SDK::UClass* assetClass = SDK::UAssetRegistryHelpers::GetClass(*source);
-			if (assetClass != nullptr && assetClass->IsSubclassOf(tileBaseClass))
+			if (tileClassResolver.IsTileAsset(*source))
 			{
 				cache.entries.push_back(source);
 				continue;
@@ -660,10 +1165,10 @@ void AssetRegistryAddons::BuildTileAssetCache(SDK::UObject* registryObject)
 			const std::string packageName = source->PackageName.GetRawString();
 			if (loggedSkippedPackages.insert(packageName).second)
 			{
-				const std::string assetName = source->AssetName.ToString();
-				const std::string className = assetClass != nullptr ? assetClass->GetName() : std::string("<null>");
-				printf("[DBDAssetRegistry] Skipping non-tile asset \"%s/%s\" (class \"%s\")\n",
-					packageName.c_str(), assetName.c_str(), className.c_str());
+				const std::string assetName = source->AssetName.GetRawString();
+				const std::string assetClass = source->AssetClass.GetRawString();
+				printf("[DBDAssetRegistry] Skipping non-tile asset \"%s/%s\" (asset class \"%s\")\n",
+					packageName.c_str(), assetName.c_str(), assetClass.c_str());
 			}
 		}
 
